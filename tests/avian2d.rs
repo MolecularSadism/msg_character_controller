@@ -2496,3 +2496,280 @@ mod backend_cast_contract {
         assert_eq!(hit.entity, character);
     }
 }
+
+// ==================== Character Stacking Tests ====================
+
+/// A character standing on another character presses down on it, the way it presses on any
+/// dynamic body (Newton's 3rd law on the spring force).
+mod character_stacking {
+    use super::*;
+
+    /// Relative tolerance for comparing forces summed in `f32`.
+    const FORCE_TOLERANCE: f32 = 1e-3;
+    /// Absolute floor, relative to a character's weight: `ConstantForce` is a running `f32` sum
+    /// of forces near that weight, so it keeps rounding residue of about this size.
+    const ROUNDING_TOLERANCE: f32 = 1e-5;
+
+    struct Stack {
+        ground: Entity,
+        lower: Entity,
+        upper: Entity,
+        config: ControllerConfig,
+    }
+
+    /// Settle one character on static ground, then spawn a second one above its head, dropped
+    /// from half the grounding distance above its riding height.
+    fn spawn_stack(app: &mut App) -> Stack {
+        let config = ControllerConfig::default();
+        let ground = spawn_ground(app, Vec2::new(0.0, 0.0), Vec2::new(100.0, 5.0));
+        let lower = spawn_character(app, Vec2::new(0.0, 25.0));
+        run_for_duration(app, 2.0);
+
+        let lower_y = app.world().get::<Transform>(lower).unwrap().translation.y;
+        let half = app
+            .world()
+            .get::<CharacterController>(lower)
+            .unwrap()
+            .capsule_half_height();
+        let rest_y = lower_y + half + config.floating.float_height + half;
+        let upper = spawn_character(
+            app,
+            Vec2::new(0.0, rest_y + config.floating.grounding_distance / 2.0),
+        );
+        Stack {
+            ground,
+            lower,
+            upper,
+            config,
+        }
+    }
+
+    fn support(app: &App, entity: Entity) -> Option<FloorSupport> {
+        app.world()
+            .get::<CharacterController>(entity)
+            .unwrap()
+            .floor_support()
+    }
+
+    fn constant_force(app: &App, entity: Entity) -> Vec2 {
+        app.world().get::<ConstantForce>(entity).unwrap().0
+    }
+
+    fn weight(app: &App, entity: Entity) -> f32 {
+        app.world().get::<ComputedMass>(entity).unwrap().value()
+            * app
+                .world()
+                .get::<CharacterController>(entity)
+                .unwrap()
+                .gravity
+                .length()
+    }
+
+    fn assert_force_eq(actual: Vec2, expected: Vec2, scale: f32, weight: f32, context: &str) {
+        let tolerance = FORCE_TOLERANCE * scale + ROUNDING_TOLERANCE * weight;
+        assert!(
+            (actual - expected).length() <= tolerance,
+            "{context}: ConstantForce {actual:?} should be {expected:?} (tolerance {tolerance})"
+        );
+    }
+
+    /// Gap between the character's collider bottom and its floor.
+    fn floor_gap(app: &App, entity: Entity) -> f32 {
+        let controller = app.world().get::<CharacterController>(entity).unwrap();
+        controller.ground_distance() - controller.capsule_half_height()
+    }
+
+    /// Tick once and check the lower character's `ConstantForce` frame by frame: it holds its own
+    /// upward spring force plus the reaction of the upper character's upward spring force, and
+    /// nothing left over from earlier frames. Returns the reaction applied this frame.
+    fn tick_and_check_lower(app: &mut App, stack: &Stack) -> Vec2 {
+        tick(app);
+        let upper_support = support(app, stack.upper);
+        let reaction = match upper_support {
+            Some(s) if s.floor == Some(stack.lower) => -s.force,
+            _ => Vec2::ZERO,
+        };
+        // The lower character's own force is only known when its spring pushes up.
+        if let Some(own) = support(app, stack.lower) {
+            assert_force_eq(
+                constant_force(app, stack.lower),
+                own.force + reaction,
+                own.force.length() + reaction.length(),
+                weight(app, stack.lower),
+                "lower character",
+            );
+        }
+        reaction
+    }
+
+    /// (a) The lower character's `ConstantForce` carries the upper character's spring support.
+    #[test]
+    fn lower_character_carries_the_upper_characters_support() {
+        let mut app = create_test_app();
+        let stack = spawn_stack(&mut app);
+
+        let mut largest_reaction = 0.0_f32;
+        for _ in 0..60 {
+            let reaction = tick_and_check_lower(&mut app, &stack);
+            largest_reaction = largest_reaction.max(reaction.length());
+        }
+
+        let upper_controller = app.world().get::<CharacterController>(stack.upper).unwrap();
+        assert_eq!(
+            upper_controller.floor.as_ref().and_then(|f| f.entity),
+            Some(stack.lower),
+            "the upper character must stand on the lower one"
+        );
+        let upper_weight = weight(&app, stack.upper);
+        assert!(
+            largest_reaction > FORCE_TOLERANCE * upper_weight,
+            "the lower character must carry a landing load, largest reaction {largest_reaction}"
+        );
+    }
+
+    /// (b) The reaction is cleared every frame: once the upper character steps off, the lower
+    /// character's `ConstantForce` holds nothing but its own force for 120 frames.
+    #[test]
+    fn reaction_is_removed_when_the_upper_character_steps_off() {
+        let mut app = create_test_app();
+        let stack = spawn_stack(&mut app);
+
+        let mut carried = false;
+        for _ in 0..120 {
+            carried |= tick_and_check_lower(&mut app, &stack) != Vec2::ZERO;
+        }
+        assert!(
+            carried,
+            "the lower character must carry the upper one first"
+        );
+
+        app.world_mut()
+            .get_mut::<MovementIntent>(stack.upper)
+            .unwrap()
+            .set_walk(1.0);
+        let mut frames = 0;
+        while frames < 300 {
+            tick_and_check_lower(&mut app, &stack);
+            frames += 1;
+            let upper = app.world().get::<CharacterController>(stack.upper).unwrap();
+            if upper.floor.as_ref().and_then(|f| f.entity) == Some(stack.ground)
+                && upper.is_grounded(&stack.config)
+            {
+                break;
+            }
+        }
+        app.world_mut()
+            .get_mut::<MovementIntent>(stack.upper)
+            .unwrap()
+            .set_walk(0.0);
+        assert!(
+            frames < 300,
+            "the upper character must step off onto the ground"
+        );
+
+        for _ in 0..120 {
+            assert_eq!(
+                tick_and_check_lower(&mut app, &stack),
+                Vec2::ZERO,
+                "the upper character no longer stands on the lower one"
+            );
+        }
+
+        // Settled and alone: no reaction left behind in the lower character's `ConstantForce`.
+        let lower_weight = weight(&app, stack.lower);
+        let residual = constant_force(&app, stack.lower);
+        assert!(
+            residual.length() <= FORCE_TOLERANCE * lower_weight,
+            "no reaction may accumulate, residual ConstantForce {residual:?}"
+        );
+    }
+
+    /// (c) The stack settles: the lower character dips under the landing load, never closes the
+    /// gap to its floor by more than half its float height, and comes back to its float height
+    /// without a growing oscillation.
+    #[test]
+    fn stacked_characters_settle() {
+        let mut app = create_test_app();
+        let stack = spawn_stack(&mut app);
+        let float_height = stack.config.floating.float_height;
+
+        let mut min_gap = f32::MAX;
+        let mut first_second_deviation = 0.0_f32;
+        let mut last_second_deviation = 0.0_f32;
+        let frames = 4 * FIXED_UPDATE_HZ as usize;
+        let second = FIXED_UPDATE_HZ as usize;
+        for frame in 0..frames {
+            tick(&mut app);
+            let gap = floor_gap(&app, stack.lower);
+            let deviation = (gap - float_height).abs();
+            min_gap = min_gap.min(gap);
+            if frame < second {
+                first_second_deviation = first_second_deviation.max(deviation);
+            }
+            if frame >= frames - second {
+                last_second_deviation = last_second_deviation.max(deviation);
+            }
+        }
+        println!(
+            "PROOF: min gap {min_gap}, deviation first second {first_second_deviation}, last second {last_second_deviation}"
+        );
+
+        assert!(
+            first_second_deviation > 1e-2 * float_height,
+            "the lower character must give under the landing load, deviation {first_second_deviation}"
+        );
+        assert!(
+            min_gap >= float_height / 2.0,
+            "the lower character sank to gap {min_gap}, below half its float height {float_height}"
+        );
+        assert!(
+            last_second_deviation <= 1e-2 * float_height
+                && last_second_deviation < first_second_deviation,
+            "the stack must settle, last-second deviation {last_second_deviation}"
+        );
+
+        let upper_gap = floor_gap(&app, stack.upper);
+        assert!(
+            (upper_gap - float_height).abs() <= 1e-2 * float_height,
+            "the upper character must float on the lower one, gap {upper_gap}"
+        );
+    }
+
+    /// (d) Regression guard: a character standing on a dynamic box still pushes the box down by
+    /// exactly its upward spring force, and the box keeps no force once that support is gone.
+    #[test]
+    fn dynamic_box_reaction_is_unchanged() {
+        let mut app = create_test_app();
+        spawn_ground(&mut app, Vec2::new(0.0, 0.0), Vec2::new(100.0, 5.0));
+        let box_half = Vec2::new(20.0, 5.0);
+        let dynamic_box = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, 5.0 + box_half.y, 0.0),
+                RigidBody::Dynamic,
+                Collider::rectangle(box_half.x * 2.0, box_half.y * 2.0),
+                LockedAxes::ROTATION_LOCKED,
+                ConstantForce::default(),
+            ))
+            .id();
+        let character = spawn_character(&mut app, Vec2::new(0.0, 5.0 + 2.0 * box_half.y + 20.0));
+
+        let mut pressed = false;
+        for _ in 0..180 {
+            tick(&mut app);
+            let expected = match support(&app, character) {
+                Some(s) if s.floor == Some(dynamic_box) => -s.force,
+                _ => Vec2::ZERO,
+            };
+            pressed |= expected != Vec2::ZERO;
+            assert_force_eq(
+                constant_force(&app, dynamic_box),
+                expected,
+                expected.length(),
+                weight(&app, character),
+                "dynamic box",
+            );
+        }
+        assert!(pressed, "the character must stand on the box");
+    }
+}
