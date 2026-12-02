@@ -174,7 +174,7 @@ This enables spherical planet gameplay where "up" varies by position.
 
 ## Important Implementation Notes
 
-1. **Force Isolation**: The controller tracks forces it applies to avoid interfering with external forces. Forces are subtracted at frame start and applied at frame end.
+1. **Force Isolation**: The controller tracks forces it applies to avoid interfering with external forces. Forces are subtracted at frame start and applied at frame end. Ground reactions (the negated upward spring force) go to dynamic floor bodies, characters included, and are tracked separately through `ReactiveForceApplied` messages: `clear_controller_forces` subtracts only a controller's own force, `clear_reactive_forces` the reactions.
 
 2. **Jump Spring Filtering**: After jumping or flying up, downward spring forces are filtered for `spring.jump_filter_duration` to prevent counteracting the upward motion.
 
