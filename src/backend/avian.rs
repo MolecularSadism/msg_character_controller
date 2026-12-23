@@ -957,7 +957,8 @@ pub fn avian_apply_fall_gravity(
 /// 1. For every controller: apply its accumulated force/torque to its own
 ///    `ConstantForce`/`ConstantTorque`, store it for next frame's subtraction
 ///    (`clear_controller_forces`), and collect its ground reaction.
-/// 2. Add each collected ground reaction (the negated upward spring force) to
+/// 2. Add each collected ground reaction (the negated upward spring force plus,
+///    while grounded, the character's weight) to
 ///    its floor body if that body is [`RigidBody::Dynamic`] and has a
 ///    `ConstantForce`, and fire a `ReactiveForceApplied` message so
 ///    `clear_reactive_forces` subtracts it next frame.
@@ -977,21 +978,13 @@ pub fn avian_apply_fall_gravity(
 ///
 /// # Load a stacked character carries
 ///
-/// The reaction is the upper character's upward spring force, not its weight:
-/// a grounded character gets no gravity (`avian_accumulate_gravity` skips it),
-/// so once it has settled at its float height its spring force, and with it
-/// the load on the character below, falls to zero. The lower character carries
-/// the upper one while it lands or moves, not at rest.
-///
-/// With the default config, an equal-mass upper character dropped from 2
-/// units above its riding height onto a settled one pushes it down by about
-/// 1.25 (floor gap 4.75 of float height 6) and
-/// the stack settles within 4 s; three- and five-character stacks settle the
-/// same way. Each spring force is scaled by its own character's mass, so a
-/// much heavier upper character acts on the lower one as a stiff, undamped
-/// spring: at 10-20x the mass the lower one bottoms out on its floor during
-/// the landing and recovers; from about 30x it stays pinned to its floor and
-/// keeps chattering.
+/// A grounded character gets no gravity (`avian_accumulate_gravity` skips it),
+/// so the spring system lays its weight on its floor instead: the floor carries
+/// the character at rest, and the spring's reaction on top while it lands or
+/// moves. A lower character's spring then holds the upper one's weight and
+/// rests below its float height by `upper mass * gravity / (spring.strength *
+/// lower mass)`. Past the load that closes that gap, the lower character rests
+/// on its floor through its collider and the floor carries the rest.
 #[allow(clippy::type_complexity)]
 pub fn apply_controller_forces(
     mut queries: ParamSet<(

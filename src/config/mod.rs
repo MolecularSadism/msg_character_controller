@@ -743,11 +743,14 @@ impl CharacterController {
 
     // === Ground Reaction Force Methods ===
 
-    /// Set the ground reaction force to apply to a dynamic ground entity.
-    /// Called by the spring force system when pushing against ground.
-    pub(crate) fn set_ground_reaction(&mut self, entity: Entity, force: Vec2) {
-        self.ground_reaction_entity = Some(entity);
-        self.ground_reaction_force = force;
+    /// Add to the ground reaction force applied to a dynamic ground entity this step.
+    /// Called by the spring force system with the character's weight and the spring's reaction.
+    pub(crate) fn add_ground_reaction(&mut self, entity: Entity, force: Vec2) {
+        if self.ground_reaction_entity != Some(entity) {
+            self.ground_reaction_entity = Some(entity);
+            self.ground_reaction_force = Vec2::ZERO;
+        }
+        self.ground_reaction_force += force;
     }
 
     /// Clear the ground reaction force and the floor support.

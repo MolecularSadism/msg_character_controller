@@ -2565,6 +2565,25 @@ mod character_stacking {
                 .length()
     }
 
+    /// What `character` laid on `floor` on the last step: the reaction to its upward spring
+    /// force and, while grounded on it, its weight.
+    fn load_on(app: &App, character: Entity, floor: Entity) -> Vec2 {
+        let world = app.world();
+        let controller = world.get::<CharacterController>(character).unwrap();
+        let config = world.get::<ControllerConfig>(character).unwrap();
+        let spring = match support(app, character) {
+            Some(s) if s.floor == Some(floor) => -s.force,
+            _ => Vec2::ZERO,
+        };
+        let on_floor = controller.floor.as_ref().and_then(|f| f.entity) == Some(floor);
+        let carried = if on_floor && controller.is_grounded(config) {
+            world.get::<ComputedMass>(character).unwrap().value() * controller.gravity
+        } else {
+            Vec2::ZERO
+        };
+        spring + carried
+    }
+
     fn assert_force_eq(actual: Vec2, expected: Vec2, scale: f32, weight: f32, context: &str) {
         let tolerance = FORCE_TOLERANCE * scale + ROUNDING_TOLERANCE * weight;
         assert!(
@@ -2580,15 +2599,11 @@ mod character_stacking {
     }
 
     /// Tick once and check the lower character's `ConstantForce` frame by frame: it holds its own
-    /// upward spring force plus the reaction of the upper character's upward spring force, and
-    /// nothing left over from earlier frames. Returns the reaction applied this frame.
+    /// upward spring force plus the upper character's load (spring reaction and weight), and
+    /// nothing left over from earlier frames. Returns the load applied this frame.
     fn tick_and_check_lower(app: &mut App, stack: &Stack) -> Vec2 {
         tick(app);
-        let upper_support = support(app, stack.upper);
-        let reaction = match upper_support {
-            Some(s) if s.floor == Some(stack.lower) => -s.force,
-            _ => Vec2::ZERO,
-        };
+        let reaction = load_on(app, stack.upper, stack.lower);
         // The lower character's own force is only known when its spring pushes up.
         if let Some(own) = support(app, stack.lower) {
             assert_force_eq(
@@ -2684,48 +2699,43 @@ mod character_stacking {
         );
     }
 
-    /// (c) The stack settles: the lower character dips under the landing load, never closes the
-    /// gap to its floor by more than half its float height, and comes back to its float height
-    /// without a growing oscillation.
+    /// (c) The stack settles: the lower character's spring holds the upper character's weight,
+    /// so it comes to rest below its float height by that weight over its spring stiffness,
+    /// without a lasting oscillation, and the upper character floats on it.
     #[test]
     fn stacked_characters_settle() {
         let mut app = create_test_app();
         let stack = spawn_stack(&mut app);
         let float_height = stack.config.floating.float_height;
+        let mass = |app: &App, e: Entity| app.world().get::<ComputedMass>(e).unwrap().value();
+        let gravity = app
+            .world()
+            .get::<CharacterController>(stack.lower)
+            .unwrap()
+            .gravity
+            .length();
+        let sag = mass(&app, stack.upper) * gravity
+            / (stack.config.spring.strength * mass(&app, stack.lower));
+        let settled_gap = float_height - sag;
+        assert!(
+            settled_gap > 0.0,
+            "the fixture must hold the load on the spring, settled gap {settled_gap}"
+        );
 
-        let mut min_gap = f32::MAX;
-        let mut first_second_deviation = 0.0_f32;
-        let mut last_second_deviation = 0.0_f32;
         let frames = 4 * FIXED_UPDATE_HZ as usize;
         let second = FIXED_UPDATE_HZ as usize;
+        let mut last_second_deviation = 0.0_f32;
         for frame in 0..frames {
             tick(&mut app);
-            let gap = floor_gap(&app, stack.lower);
-            let deviation = (gap - float_height).abs();
-            min_gap = min_gap.min(gap);
-            if frame < second {
-                first_second_deviation = first_second_deviation.max(deviation);
-            }
             if frame >= frames - second {
-                last_second_deviation = last_second_deviation.max(deviation);
+                let gap = floor_gap(&app, stack.lower);
+                last_second_deviation = last_second_deviation.max((gap - settled_gap).abs());
             }
         }
-        println!(
-            "PROOF: min gap {min_gap}, deviation first second {first_second_deviation}, last second {last_second_deviation}"
-        );
-
+        println!("PROOF: settled gap {settled_gap}, last-second deviation {last_second_deviation}");
         assert!(
-            first_second_deviation > 1e-2 * float_height,
-            "the lower character must give under the landing load, deviation {first_second_deviation}"
-        );
-        assert!(
-            min_gap >= float_height / 2.0,
-            "the lower character sank to gap {min_gap}, below half its float height {float_height}"
-        );
-        assert!(
-            last_second_deviation <= 1e-2 * float_height
-                && last_second_deviation < first_second_deviation,
-            "the stack must settle, last-second deviation {last_second_deviation}"
+            last_second_deviation <= 1e-2 * float_height,
+            "the lower character must rest at gap {settled_gap}, last-second deviation {last_second_deviation}"
         );
 
         let upper_gap = floor_gap(&app, stack.upper);
@@ -2735,10 +2745,10 @@ mod character_stacking {
         );
     }
 
-    /// (d) Regression guard: a character standing on a dynamic box still pushes the box down by
-    /// exactly its upward spring force, and the box keeps no force once that support is gone.
+    /// (d) A character standing on a dynamic box pushes it down by exactly its load each frame:
+    /// the reaction to its upward spring force plus, while grounded, its weight.
     #[test]
-    fn dynamic_box_reaction_is_unchanged() {
+    fn dynamic_box_carries_the_characters_load() {
         let mut app = create_test_app();
         spawn_ground(&mut app, Vec2::new(0.0, 0.0), Vec2::new(100.0, 5.0));
         let box_half = Vec2::new(20.0, 5.0);
@@ -2757,10 +2767,7 @@ mod character_stacking {
         let mut pressed = false;
         for _ in 0..180 {
             tick(&mut app);
-            let expected = match support(&app, character) {
-                Some(s) if s.floor == Some(dynamic_box) => -s.force,
-                _ => Vec2::ZERO,
-            };
+            let expected = load_on(&app, character, dynamic_box);
             pressed |= expected != Vec2::ZERO;
             assert_force_eq(
                 constant_force(&app, dynamic_box),
@@ -2771,5 +2778,46 @@ mod character_stacking {
             );
         }
         assert!(pressed, "the character must stand on the box");
+    }
+
+    /// (e) At rest on a dynamic box, once its spring has settled, a character still weighs on the
+    /// box with its full weight along gravity.
+    #[test]
+    fn a_character_at_rest_weighs_on_its_dynamic_floor() {
+        let mut app = create_test_app();
+        spawn_ground(&mut app, Vec2::new(0.0, 0.0), Vec2::new(100.0, 5.0));
+        let box_half = Vec2::new(20.0, 5.0);
+        let dynamic_box = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, 5.0 + box_half.y, 0.0),
+                RigidBody::Dynamic,
+                Collider::rectangle(box_half.x * 2.0, box_half.y * 2.0),
+                LockedAxes::ROTATION_LOCKED,
+                ConstantForce::default(),
+            ))
+            .id();
+        let character = spawn_character(&mut app, Vec2::new(0.0, 5.0 + 2.0 * box_half.y + 20.0));
+        run_for_duration(&mut app, 3.0);
+
+        let controller = app.world().get::<CharacterController>(character).unwrap();
+        let weight_force =
+            app.world().get::<ComputedMass>(character).unwrap().value() * controller.gravity;
+        let spring = support(&app, character).map_or(Vec2::ZERO, |s| s.force);
+        println!(
+            "PROOF: box force {:?}, weight {weight_force:?}, settled spring {spring:?}",
+            constant_force(&app, dynamic_box)
+        );
+        assert!(
+            spring.length() <= FORCE_TOLERANCE * weight_force.length(),
+            "the spring must have settled, still pushing {spring:?}"
+        );
+        assert_force_eq(
+            constant_force(&app, dynamic_box),
+            weight_force,
+            weight_force.length(),
+            weight_force.length(),
+            "box under a resting character",
+        );
     }
 }
