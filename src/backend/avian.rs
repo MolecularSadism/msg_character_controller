@@ -832,14 +832,22 @@ pub fn clear_controller_forces(
 /// those forces from the corresponding entities' `ConstantForce` components.
 ///
 /// This ensures that ground entities don't accumulate forces indefinitely
-/// when characters stand on them.
+/// when characters stand on them. A character that received reactions also
+/// keeps their sum as its `carried_load`, which its spring holds this step.
 pub fn clear_reactive_forces(
     mut messages: MessageReader<ReactiveForceApplied>,
     mut forces: Query<&mut ConstantForce>,
+    mut controllers: Query<&mut CharacterController>,
 ) {
     const EPSILON: f32 = 1e-6;
 
+    for mut controller in &mut controllers {
+        controller.carried_load = Vec2::ZERO;
+    }
     for msg in messages.read() {
+        if let Ok(mut controller) = controllers.get_mut(msg.entity) {
+            controller.carried_load += msg.force;
+        }
         let Ok(mut force) = forces.get_mut(msg.entity) else {
             continue;
         };
@@ -981,10 +989,10 @@ pub fn avian_apply_fall_gravity(
 /// A grounded character gets no gravity (`avian_accumulate_gravity` skips it),
 /// so the spring system lays its weight on its floor instead: the floor carries
 /// the character at rest, and the spring's reaction on top while it lands or
-/// moves. A lower character's spring then holds the upper one's weight and
-/// rests below its float height by `upper mass * gravity / (spring.strength *
-/// lower mass)`. Past the load that closes that gap, the lower character rests
-/// on its floor through its collider and the floor carries the rest.
+/// moves. A character that a reaction lands on keeps it as its carried load,
+/// and its spring adds that load the next step: it stays at its float height
+/// and passes the load on to its own floor. `spring.max_force` caps what a
+/// spring holds; past it, the character sinks and rests on its collider.
 #[allow(clippy::type_complexity)]
 pub fn apply_controller_forces(
     mut queries: ParamSet<(

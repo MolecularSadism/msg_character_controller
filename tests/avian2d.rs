@@ -2699,28 +2699,13 @@ mod character_stacking {
         );
     }
 
-    /// (c) The stack settles: the lower character's spring holds the upper character's weight,
-    /// so it comes to rest below its float height by that weight over its spring stiffness,
-    /// without a lasting oscillation, and the upper character floats on it.
+    /// (c) The stack settles: the lower character's spring holds the upper character's load,
+    /// so both come to rest at their float height without a lasting oscillation.
     #[test]
     fn stacked_characters_settle() {
         let mut app = create_test_app();
         let stack = spawn_stack(&mut app);
         let float_height = stack.config.floating.float_height;
-        let mass = |app: &App, e: Entity| app.world().get::<ComputedMass>(e).unwrap().value();
-        let gravity = app
-            .world()
-            .get::<CharacterController>(stack.lower)
-            .unwrap()
-            .gravity
-            .length();
-        let sag = mass(&app, stack.upper) * gravity
-            / (stack.config.spring.strength * mass(&app, stack.lower));
-        let settled_gap = float_height - sag;
-        assert!(
-            settled_gap > 0.0,
-            "the fixture must hold the load on the spring, settled gap {settled_gap}"
-        );
 
         let frames = 4 * FIXED_UPDATE_HZ as usize;
         let second = FIXED_UPDATE_HZ as usize;
@@ -2729,13 +2714,13 @@ mod character_stacking {
             tick(&mut app);
             if frame >= frames - second {
                 let gap = floor_gap(&app, stack.lower);
-                last_second_deviation = last_second_deviation.max((gap - settled_gap).abs());
+                last_second_deviation = last_second_deviation.max((gap - float_height).abs());
             }
         }
-        println!("PROOF: settled gap {settled_gap}, last-second deviation {last_second_deviation}");
+        println!("PROOF: last-second deviation {last_second_deviation}");
         assert!(
             last_second_deviation <= 1e-2 * float_height,
-            "the lower character must rest at gap {settled_gap}, last-second deviation {last_second_deviation}"
+            "the lower character must rest at its float height, last-second deviation {last_second_deviation}"
         );
 
         let upper_gap = floor_gap(&app, stack.upper);
@@ -2743,6 +2728,57 @@ mod character_stacking {
             (upper_gap - float_height).abs() <= 1e-2 * float_height,
             "the upper character must float on the lower one, gap {upper_gap}"
         );
+    }
+
+    /// (f) The tallest equal-mass stack whose bottom spring can hold the weight above it within
+    /// `spring.max_force` settles with every character at its float height.
+    #[test]
+    fn the_tallest_holdable_stack_keeps_its_float_heights() {
+        let mut app = create_test_app();
+        let config = ControllerConfig::default();
+        spawn_ground(&mut app, Vec2::new(0.0, 0.0), Vec2::new(100.0, 5.0));
+        let mut stack = vec![spawn_character(&mut app, Vec2::new(0.0, 25.0))];
+        let gravity = app
+            .world()
+            .get::<CharacterController>(stack[0])
+            .unwrap()
+            .gravity
+            .length();
+        let max_force = config
+            .spring
+            .max_force
+            .expect("the default config caps its spring");
+        let height = (max_force / gravity).floor() as usize + 1;
+        assert!(
+            height >= 3,
+            "the fixture must stack at least three, holds {height}"
+        );
+        run_for_duration(&mut app, 2.0);
+        for _ in 1..height {
+            let below = *stack.last().unwrap();
+            let y = app.world().get::<Transform>(below).unwrap().translation.y;
+            let half = app
+                .world()
+                .get::<CharacterController>(below)
+                .unwrap()
+                .capsule_half_height();
+            stack.push(spawn_character(
+                &mut app,
+                Vec2::new(0.0, y + 2.0 * half + config.floating.float_height),
+            ));
+            run_for_duration(&mut app, 1.0);
+        }
+        run_for_duration(&mut app, 3.0);
+
+        for (level, &character) in stack.iter().enumerate() {
+            let gap = floor_gap(&app, character);
+            println!("PROOF: level {level} gap {gap}");
+            assert!(
+                (gap - config.floating.float_height).abs() <= 1e-2 * config.floating.float_height,
+                "level {level} must float at {}, gap {gap}",
+                config.floating.float_height
+            );
+        }
     }
 
     /// (d) A character standing on a dynamic box pushes it down by exactly its load each frame:
