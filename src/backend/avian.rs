@@ -832,14 +832,22 @@ pub fn clear_controller_forces(
 /// those forces from the corresponding entities' `ConstantForce` components.
 ///
 /// This ensures that ground entities don't accumulate forces indefinitely
-/// when characters stand on them.
+/// when characters stand on them. A character that received reactions also
+/// keeps their sum as its `carried_load`, which its spring holds this step.
 pub fn clear_reactive_forces(
     mut messages: MessageReader<ReactiveForceApplied>,
     mut forces: Query<&mut ConstantForce>,
+    mut controllers: Query<&mut CharacterController>,
 ) {
     const EPSILON: f32 = 1e-6;
 
+    for mut controller in &mut controllers {
+        controller.carried_load = Vec2::ZERO;
+    }
     for msg in messages.read() {
+        if let Ok(mut controller) = controllers.get_mut(msg.entity) {
+            controller.carried_load += msg.force;
+        }
         let Ok(mut force) = forces.get_mut(msg.entity) else {
             continue;
         };
@@ -952,26 +960,64 @@ pub fn avian_apply_fall_gravity(
 
 /// Apply controller forces at the end of each frame.
 ///
-/// This system runs AFTER all controller force systems. It:
-/// 1. Applies accumulated forces to ConstantForce/ConstantTorque
-/// 2. Stores what we applied for next frame's subtraction
-/// 3. Applies ground reaction forces to dynamic ground bodies
-/// 4. Fires `ReactiveForceApplied` messages for ground reaction forces
+/// This system runs AFTER all controller force systems, in two passes:
 ///
-/// This ensures our forces are integrated by Avian's physics step.
+/// 1. For every controller: apply its accumulated force/torque to its own
+///    `ConstantForce`/`ConstantTorque`, store it for next frame's subtraction
+///    (`clear_controller_forces`), and collect its ground reaction.
+/// 2. Add each collected ground reaction (the negated upward spring force plus,
+///    while grounded, the character's weight) to
+///    its floor body if that body is [`RigidBody::Dynamic`] and has a
+///    `ConstantForce`, and fire a `ReactiveForceApplied` message so
+///    `clear_reactive_forces` subtracts it next frame.
+///
+/// The floor may itself be a character: a character standing on another
+/// character presses down on it, the same way it presses on any dynamic body.
+/// The lower character's `ConstantForce` then carries its own applied force
+/// plus the reactions of the characters on it. The two parts are cleared
+/// independently in the next Preparation phase: `clear_controller_forces`
+/// subtracts only the controller's own stored force, `clear_reactive_forces`
+/// subtracts only the messaged reactions. Both are plain subtractions, so
+/// their relative order does not affect the result; they are chained and
+/// both run before any controller system accumulates new forces.
+///
+/// Kinematic and static floors, and characters with `RigidBodyDisabled`,
+/// receive no reaction.
+///
+/// # Load a stacked character carries
+///
+/// A grounded character gets no gravity (`avian_accumulate_gravity` skips it),
+/// so the spring system lays its weight on its floor instead: the floor carries
+/// the character at rest, and the spring's reaction on top while it lands or
+/// moves. A character that a reaction lands on keeps it as its carried load,
+/// and its spring adds that load the next step: it stays at its float height
+/// and passes the load on to its own floor. `spring.max_force` caps what a
+/// spring holds; past it, the character sinks and rests on its collider.
+#[allow(clippy::type_complexity)]
 pub fn apply_controller_forces(
-    mut q: Query<
-        (
-            &mut CharacterController,
-            Option<&mut ConstantForce>,
-            Option<&mut ConstantTorque>,
-        ),
-        Without<RigidBodyDisabled>,
-    >,
-    mut ground_forces: Query<(&mut ConstantForce, &RigidBody), Without<CharacterController>>,
+    mut queries: ParamSet<(
+        Query<
+            (
+                &mut CharacterController,
+                Option<&mut ConstantForce>,
+                Option<&mut ConstantTorque>,
+            ),
+            Without<RigidBodyDisabled>,
+        >,
+        Query<(
+            &mut ConstantForce,
+            &RigidBody,
+            Has<CharacterController>,
+            Has<RigidBodyDisabled>,
+        )>,
+    )>,
+    mut reactions: Local<Vec<(Entity, Vec2)>>,
     mut reactive_messages: MessageWriter<ReactiveForceApplied>,
 ) {
-    for (mut controller, constant_force, constant_torque) in &mut q {
+    reactions.clear();
+
+    // Pass 1: each controller's own forces; collect ground reactions.
+    for (mut controller, constant_force, constant_torque) in &mut queries.p0() {
         // Get accumulated forces and prepare for next frame
         let (force_to_apply, torque_to_apply) = controller.finalize_frame();
 
@@ -983,21 +1029,31 @@ pub fn apply_controller_forces(
             torque.0 += torque_to_apply;
         }
 
-        // Apply ground reaction force to dynamic ground bodies
-        if let Some((ground_entity, reaction_force)) = controller.take_ground_reaction()
-            && let Ok((mut ground_force, rigid_body)) = ground_forces.get_mut(ground_entity)
-        {
-            // Only apply reaction force to dynamic bodies
-            if *rigid_body == RigidBody::Dynamic {
-                ground_force.0 += reaction_force;
-
-                // Fire message so the force can be cleared next frame
-                reactive_messages.write(ReactiveForceApplied {
-                    entity: ground_entity,
-                    force: reaction_force,
-                });
-            }
+        if let Some(reaction) = controller.take_ground_reaction() {
+            reactions.push(reaction);
         }
+    }
+
+    // Pass 2: ground reactions onto dynamic floor bodies, characters included.
+    let mut ground_forces = queries.p1();
+    for &(ground_entity, reaction_force) in reactions.iter() {
+        let Ok((mut ground_force, rigid_body, is_character, is_disabled)) =
+            ground_forces.get_mut(ground_entity)
+        else {
+            continue;
+        };
+        // Only apply reaction force to dynamic bodies. A disabled character keeps
+        // its `ConstantForce` clear, like the controller does for its own forces.
+        if *rigid_body != RigidBody::Dynamic || (is_character && is_disabled) {
+            continue;
+        }
+        ground_force.0 += reaction_force;
+
+        // Fire message so the force can be cleared next frame
+        reactive_messages.write(ReactiveForceApplied {
+            entity: ground_entity,
+            force: reaction_force,
+        });
     }
 }
 

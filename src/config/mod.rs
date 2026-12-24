@@ -226,6 +226,10 @@ pub struct CharacterController {
     /// it pushed against. Kept until the next spring pass.
     #[reflect(ignore)]
     pub(crate) floor_support: Option<FloorSupport>,
+    /// Ground reactions the backend laid on this character on the last step: the weight and
+    /// spring push of whoever stands on it. The spring holds it on top of the character.
+    #[reflect(ignore)]
+    pub(crate) carried_load: Vec2,
 
     // === Stair Configuration ===
     /// Configuration for stair stepping behavior.
@@ -290,6 +294,7 @@ impl Default for CharacterController {
             ground_reaction_entity: None,
             ground_reaction_force: Vec2::ZERO,
             floor_support: None,
+            carried_load: Vec2::ZERO,
             // Stair configuration (enabled by default)
             stair_config: Some(StairConfig::default()),
         }
@@ -743,11 +748,14 @@ impl CharacterController {
 
     // === Ground Reaction Force Methods ===
 
-    /// Set the ground reaction force to apply to a dynamic ground entity.
-    /// Called by the spring force system when pushing against ground.
-    pub(crate) fn set_ground_reaction(&mut self, entity: Entity, force: Vec2) {
-        self.ground_reaction_entity = Some(entity);
-        self.ground_reaction_force = force;
+    /// Add to the ground reaction force applied to a dynamic ground entity this step.
+    /// Called by the spring force system with the character's weight and the spring's reaction.
+    pub(crate) fn add_ground_reaction(&mut self, entity: Entity, force: Vec2) {
+        if self.ground_reaction_entity != Some(entity) {
+            self.ground_reaction_entity = Some(entity);
+            self.ground_reaction_force = Vec2::ZERO;
+        }
+        self.ground_reaction_force += force;
     }
 
     /// Clear the ground reaction force and the floor support.
@@ -763,6 +771,12 @@ impl CharacterController {
     /// and survives force application, so a host can read it after the physics step.
     pub fn floor_support(&self) -> Option<FloorSupport> {
         self.floor_support
+    }
+
+    /// The ground reactions laid on this character on the last step by those standing on it,
+    /// which its spring holds on top of its own support.
+    pub fn carried_load(&self) -> Vec2 {
+        self.carried_load
     }
 
     /// Take the ground reaction force info for application.

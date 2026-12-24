@@ -250,8 +250,9 @@ pub fn evaluate_intent<B: CharacterPhysicsBackend>(
 ///
 /// **Dynamic ground reaction**: When the spring applies an upward force to the
 /// character while standing on a dynamic rigidbody, an equal and opposite force
-/// is applied to the ground entity (Newton's 3rd law). This enables pushing down
-/// dynamic platforms, balls, etc.
+/// is applied to the ground entity (Newton's 3rd law). A grounded character also lays its
+/// weight (`mass * gravity`) on that entity, since the gravity systems skip it while grounded.
+/// This enables pushing down dynamic platforms, balls, etc., at rest as well as in motion.
 ///
 /// Downward spring forces are filtered when:
 /// - `intends_upward_propulsion` is true (same-frame filtering)
@@ -274,6 +275,19 @@ pub fn accumulate_spring_force<B: CharacterPhysicsBackend>(world: &mut World) {
         let Some(ref floor) = controller.floor else {
             continue;
         };
+
+        // A grounded character feels no gravity (the gravity systems skip it), so its floor
+        // carries the weight the controller withholds, at rest as well as in motion.
+        if controller.is_grounded(&config)
+            && let Some(ground_entity) = floor.entity
+        {
+            let mass = B::get_mass(world, entity);
+            if mass > 0.0
+                && let Some(mut ctrl) = world.get_mut::<CharacterController>(entity)
+            {
+                ctrl.add_ground_reaction(ground_entity, controller.gravity * mass);
+            }
+        }
 
         // Skip spring force if the surface slope exceeds max_slope_angle
         // This prevents the spring from activating on walls when the character rotates
@@ -350,6 +364,10 @@ pub fn accumulate_spring_force<B: CharacterPhysicsBackend>(world: &mut World) {
             spring_force *= config.floating.grounding_strength;
         }
 
+        // Hold what stands on the character: its spring adds the load laid on it last step, so
+        // a carried load leaves its float height alone and passes on to its own floor.
+        spring_force += (-controller.carried_load.dot(up)).max(0.0);
+
         // Clamp spring force to configured max, or use formula-based fallback.
         // The fallback prevents overflow when entering the spring zone at high velocity.
         let gravity_magnitude = controller.gravity.length();
@@ -395,7 +413,7 @@ pub fn accumulate_spring_force<B: CharacterPhysicsBackend>(world: &mut World) {
             // Store the reaction force (opposite direction) to apply to the ground
             let reaction_force = -force; // Opposite of the force applied to player
             if let Some(mut ctrl) = world.get_mut::<CharacterController>(entity) {
-                ctrl.set_ground_reaction(ground_entity, reaction_force);
+                ctrl.add_ground_reaction(ground_entity, reaction_force);
             }
         }
     }
